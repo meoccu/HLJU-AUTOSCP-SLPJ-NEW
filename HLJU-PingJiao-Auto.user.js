@@ -1,8 +1,8 @@
 // ==UserScript==
 // @name         黑龙江大学自动评教助手
 // @namespace    https://zlpj.hlju.edu.cn/
-// @version      3.0.0
-// @description  基于真实路由重写：自动进入问卷、判断题选"是"、量表题选满分、主观题填评语、自动提交、循环遍历全部待评课程。支持手动核验/全自动双模式。
+// @version      3.0.1
+// @description  基于真实路由重写：自动进入问卷、判断题选"是"、量表题选满分、主观题填评语、自动提交、循环遍历全部待评课程。支持手动核验/全自动双模式。（已修复自动输入评语失效问题）
 // @author       WorkBuddy
 // @match        *://zlpj.hlju.edu.cn/*
 // @grant        none
@@ -13,23 +13,23 @@
 (function () {
   'use strict';
 
-  /* =========================================================================
+  /* ============================================================================
    *  防重复注入：若已加载则直接退出
-   * ========================================================================= */
+   * ============================================================================ */
   if (window.__HLJU_AUTO_EVAL__) {
     console.log('[自动评教] 脚本已加载，跳过重复注入');
     return;
   }
   window.__HLJU_AUTO_EVAL__ = true;
 
-  /* =========================================================================
+  /* ============================================================================
    *  配置
-   * ========================================================================= */
+   * ============================================================================ */
   const CONFIG = {
     fillDelay: 800,
     submitDelay: 1000,
     pollInterval: 1500,
-    // 评分档位：'5'=满分(选项第0个)，'4'=良好(第1个)
+    // 评分档位：'5'=满分(选项第0个), '4'=良好(第1个)
     scoreLevel: '5',
     // 两道主观题评语
     commentBest:
@@ -42,9 +42,9 @@
     mode: 'manual',
   };
 
-  /* =========================================================================
+  /* ============================================================================
    *  运行状态
-   * ========================================================================= */
+   * ============================================================================ */
   const STATE = {
     running: false,
     totalCount: 0,
@@ -82,11 +82,11 @@
 
   function delay(ms) { return new Promise((r) => setTimeout(r, ms)); }
 
-  /* =========================================================================
+  /* ============================================================================
    *  路由检测 —— 基于真实 hash
    *    /survery/children/surverySubmit/  → 问卷页
    *    /survery                          → 列表页
-   * ========================================================================= */
+   * ============================================================================ */
   function detectPage() {
     const h = window.location.hash;
     if (h.includes('/survery/children/surverySubmit/')) return 'survey';
@@ -100,20 +100,163 @@
     return s.display !== 'none' && s.visibility !== 'hidden' && s.opacity !== '0';
   }
 
-  function triggerVueInput(el) {
-    el.dispatchEvent(new Event('input', { bubbles: true }));
-    el.dispatchEvent(new Event('change', { bubbles: true }));
+  function isInPanel(el) {
+    return !!(el && el.closest && el.closest('#auto-eval-panel'));
+  }
+
+  /* ============================================================================
+   *  跨 Shadow DOM / 同源 iframe 查询（自动排除脚本自身面板）
+   * ============================================================================ */
+  function queryAllPageElements(selector, root) {
+    root = root || document;
+    const results = [];
+    try {
+      const nodes = root.querySelectorAll(selector);
+      for (const node of nodes) {
+        if (!isInPanel(node)) results.push(node);
+      }
+
+      // 遍历开放 Shadow DOM
+      const all = root.querySelectorAll('*');
+      for (const el of all) {
+        if (isInPanel(el)) continue;
+        if (el.shadowRoot) {
+          results.push(...queryAllPageElements(selector, el.shadowRoot));
+        }
+      }
+
+      // 遍历同源 iframe
+      const iframes = root.querySelectorAll('iframe');
+      for (const frame of iframes) {
+        try {
+          if (frame.contentDocument) {
+            results.push(...queryAllPageElements(selector, frame.contentDocument));
+          }
+        } catch (e) {
+          // 跨域 iframe 忽略
+        }
+      }
+    } catch (e) {
+      log('DOM 查询异常:', e);
+    }
+    return results;
+  }
+
+  /* ============================================================================
+   *  兼容 Vue 2 / VUX (x-textarea) / WeUI / 原生表单的可靠输入触发器
+   * ============================================================================ */
+  function dispatchInputEvents(el, text) {
+    try {
+      el.dispatchEvent(new CompositionEvent('compositionstart', { bubbles: true, data: '' }));
+    } catch (e) {}
+
+    try {
+      const inputEvt = new InputEvent('input', {
+        bubbles: true,
+        cancelable: true,
+        inputType: 'insertText',
+        data: text,
+      });
+      el.dispatchEvent(inputEvt);
+    } catch (e) {
+      el.dispatchEvent(new Event('input', { bubbles: true, cancelable: true }));
+    }
+
+    try {
+      el.dispatchEvent(new CompositionEvent('compositionend', { bubbles: true, data: text }));
+    } catch (e) {}
+
+    // 某些监听者在 compositionend 后才接收 input
+    el.dispatchEvent(new Event('input', { bubbles: true, cancelable: true }));
+    el.dispatchEvent(new KeyboardEvent('keyup', { bubbles: true, key: ' ' }));
+    el.dispatchEvent(new Event('change', { bubbles: true, cancelable: true }));
     el.dispatchEvent(new Event('blur', { bubbles: true }));
   }
 
-  /* =========================================================================
-   *  弹窗自动确认（vux weui-dialog / sweetalert2）
-   * ========================================================================= */
+  function triggerVueInput(el, text) {
+    dispatchInputEvents(el, typeof text === 'string' ? text : (el.value || ''));
+  }
+
+  function syncVueComponentValue(el, text) {
+    // 兼容 Vue 2 / VUX 组件（如 x-textarea / x-input）：若事件未能同步 v-model，尝试直接同步组件状态
+    let cur = el;
+    for (let depth = 0; cur && depth < 4; depth++, cur = cur.parentElement) {
+      const vm = cur.__vue__;
+      if (!vm) continue;
+      try {
+        if ('currentValue' in vm && vm.currentValue !== text) {
+          vm.currentValue = text;
+        }
+        if (typeof vm.$emit === 'function') {
+          vm.$emit('input', text);
+          vm.$emit('on-change', text);
+        }
+        break;
+      } catch (e) {}
+    }
+  }
+
+  function setNativeInputValue(el, rawText) {
+    let text = String(rawText || '');
+    const maxLen = el.maxLength;
+    if (typeof maxLen === 'number' && maxLen > 0 && text.length > maxLen) {
+      text = text.slice(0, maxLen);
+    }
+
+    try {
+      el.scrollIntoView({ block: 'center', behavior: 'instant' });
+    } catch (e) {}
+
+    try { el.click(); } catch (e) {}
+    try { el.focus(); } catch (e) {}
+
+    // 使用原生原型 setter，绕过 Vue/框架对 value 属性的拦截
+    const proto = el.tagName === 'TEXTAREA'
+      ? HTMLTextAreaElement.prototype
+      : HTMLInputElement.prototype;
+    const descriptor = Object.getOwnPropertyDescriptor(proto, 'value');
+    if (descriptor && typeof descriptor.set === 'function') {
+      descriptor.set.call(el, text);
+    } else {
+      el.value = text;
+    }
+
+    // 同步 Vue 内部 _value 缓存（若有）
+    if ('_value' in el) {
+      try { el._value = text; } catch (e) {}
+    }
+
+    dispatchInputEvents(el, text);
+    syncVueComponentValue(el, text);
+
+    try { el.blur(); } catch (e) {}
+    return text;
+  }
+
+  function setContentEditableValue(el, rawText) {
+    const text = String(rawText || '');
+    try {
+      el.scrollIntoView({ block: 'center', behavior: 'instant' });
+    } catch (e) {}
+    try { el.click(); } catch (e) {}
+    try { el.focus(); } catch (e) {}
+
+    el.textContent = text;
+    dispatchInputEvents(el, text);
+    syncVueComponentValue(el, text);
+
+    try { el.blur(); } catch (e) {}
+    return text;
+  }
+
+  /* ============================================================================
+   *  弹窗自动确认 (vux weui-dialog / sweetalert2)
+   * ============================================================================ */
   function startDialogWatcher() {
     const observer = new MutationObserver(() => {
       if (!STATE.running) return;
 
-      // vux confirm —— 自动点"确定"
+      // vux confirm — 自动点"确定"
       const confirmBtns = document.querySelectorAll('.weui-dialog__btn_primary');
       for (const btn of confirmBtns) {
         if (isVisible(btn) && btn.textContent.includes('确定')) {
@@ -122,7 +265,7 @@
         }
       }
 
-      // vux alert —— 自动关闭
+      // vux alert — 自动关闭
       const alertBtns = document.querySelectorAll('.vux-alert .weui-dialog__btn_primary');
       for (const btn of alertBtns) {
         if (isVisible(btn)) {
@@ -143,10 +286,10 @@
     return observer;
   }
 
-  /* =========================================================================
+  /* ============================================================================
    *  列表页：获取待评教条目
    *    结构：.survery .item.bottom 中，含 .icon-defen 表示已评
-   * ========================================================================= */
+   * ============================================================================ */
   function getFirstPendingItem() {
     const items = document.querySelectorAll('.survery .item.bottom');
     for (const item of items) {
@@ -172,9 +315,9 @@
     return titleEl ? titleEl.textContent.trim() : '未知问卷';
   }
 
-  /* =========================================================================
+  /* ============================================================================
    *  列表页：处理循环
-   * ========================================================================= */
+   * ============================================================================ */
   async function processListLoop() {
     if (STATE.loopActive) return;
     STATE.loopActive = true;
@@ -252,9 +395,9 @@
     }
   }
 
-  /* =========================================================================
+  /* ============================================================================
    *  问卷页处理
-   * ========================================================================= */
+   * ============================================================================ */
   async function handleSurveyPage() {
     log('问卷页：等待加载...');
     await delay(CONFIG.fillDelay);
@@ -280,7 +423,7 @@
     await delay(CONFIG.submitDelay);
 
     // 查找提交按钮
-    const allBtns = document.querySelectorAll(
+    const allBtns = queryAllPageElements(
       'button, a.weui-btn, .x-button, [role="button"], .submitbtn'
     );
     for (const btn of allBtns) {
@@ -301,14 +444,40 @@
 
   async function fillAllQuestions() {
     try {
+      // 同步面板中可能刚修改但尚未失焦的评语
+      syncCommentsFromPanel();
+
+      // 检查问卷 DOM 是否已渲染出来
+      const totalControls =
+        queryAllPageElements('input[type="radio"], select, textarea, [contenteditable="true"], [contenteditable=""], [role="textbox"]').length;
+      if (totalControls === 0) {
+        log('问卷题目尚未渲染完成，等待重试...');
+        return false;
+      }
+
       // 每个问卷重置主观题索引
       STATE.textIndex = 0;
       fillRadios();
       fillSelects();
-      fillTextFields();
+
+      // 等待 Vue nextTick 完成（避免点击单选框触发重渲染后冲掉或延迟挂载评语框）
+      await delay(300);
+
+      await fillTextFields();
       fillSortInputs();
       fillCheckboxes();
-      await delay(200);
+
+      // 二次校验：防止 Vue 异步更新清空刚填入的评语
+      await delay(250);
+      const commentTargets = getCommentTargets();
+      const emptyAfterFill = commentTargets.filter((el) => getFieldText(el) === '');
+      if (emptyAfterFill.length > 0) {
+        log('检测到 ' + emptyAfterFill.length + ' 个评语框被重置或延迟加载，执行二次补填...');
+        STATE.textIndex = 0;
+        await fillTextFields();
+        await delay(200);
+      }
+
       return true;
     } catch (e) {
       log('填写出错:', e);
@@ -316,17 +485,24 @@
     }
   }
 
-  /* =========================================================================
+  function syncCommentsFromPanel() {
+    const cmtBest = document.getElementById('ae-cmt-best');
+    const cmtImprove = document.getElementById('ae-cmt-improve');
+    if (cmtBest && cmtBest.value.trim()) CONFIG.commentBest = cmtBest.value;
+    if (cmtImprove && cmtImprove.value.trim()) CONFIG.commentImprove = cmtImprove.value;
+  }
+
+  /* ============================================================================
    *  选项选择策略：
-   *    2 选项 → 0（判断题"是"）
-   *    5 选项 → scoreLevel 对应索引（'5'→0, '4'→1）
-   *    其他   → 0（最优）
-   *    假设选项降序排列：5,4,3,2,1（符合黑大评教"满分在前"）
-   * ========================================================================= */
+   *    2 选项 → 0 (判断题"是")
+   *    5 选项 → scoreLevel 对应索引 ('5'→0, '4'→1)
+   *    其他   → 0 (最优)
+   *    假设选项降序排列：5,4,3,2,1 (符合黑大评教"满分在前")
+   * ============================================================================ */
   function pickOptionIndex(count) {
     if (count === 2) return 0; // 判断题：选"是"
     if (count === 5) {
-      // 量表题：5分→index0，4分→index1
+      // 量表题：5分→index0, 4分→index1
       return CONFIG.scoreLevel === '4' ? 1 : 0;
     }
     return 0; // 其他：选最优（第一个）
@@ -334,7 +510,7 @@
 
   function fillRadios() {
     const groups = new Map();
-    const radios = document.querySelectorAll('input[type="radio"]');
+    const radios = queryAllPageElements('input[type="radio"]');
     for (const r of radios) {
       const name = r.getAttribute('name');
       if (!name) continue;
@@ -350,64 +526,114 @@
   }
 
   function fillSelects() {
-    const selects = document.querySelectorAll('select');
+    const selects = queryAllPageElements('select');
     for (const sel of selects) {
       const count = sel.options.length;
       if (count > 1) {
         sel.selectedIndex = pickOptionIndex(count);
-        triggerVueInput(sel);
+        triggerVueInput(sel, sel.value);
       }
     }
   }
 
-  // 填写文本框与文本域：
-  //   textarea 按顺序对应两道主观题评语（满意/改进）
-  //   其他 input 填默认文本
-  function fillTextFields() {
-    const inputs = document.querySelectorAll(
-      'input:not([type="radio"]):not([type="checkbox"]):not([type="hidden"]):not([type="submit"]):not([type="button"])'
-    );
-    for (const inp of inputs) {
-      if (inp.readOnly) continue;
-      if (inp.classList.contains('matrix_sort') || inp.classList.contains('sortnum')) continue;
-      if (!inp.value || inp.value.trim() === '') {
-        inp.value = CONFIG.defaultText;
-        triggerVueInput(inp);
+  function getNextComment() {
+    let text;
+    if (STATE.textIndex === 0) {
+      text = CONFIG.commentBest;
+    } else if (STATE.textIndex === 1) {
+      text = CONFIG.commentImprove;
+    } else {
+      // 超出两道的兜底：循环使用满意评语
+      text = CONFIG.commentBest;
+    }
+    STATE.textIndex++;
+    return text;
+  }
+
+  function getFieldText(el) {
+    if (!el) return '';
+    if (el.tagName === 'TEXTAREA' || el.tagName === 'INPUT') {
+      return (el.value || '').trim();
+    }
+    return (el.textContent || el.innerText || '').trim();
+  }
+
+  function getCommentTargets() {
+    const targets = [];
+    const seen = new Set();
+
+    // 1. 优先匹配页面中的所有 textarea（已排除脚本面板）
+    const textareas = queryAllPageElements('textarea');
+    for (const ta of textareas) {
+      if (ta.disabled || !isVisible(ta)) continue;
+      if (!seen.has(ta)) {
+        seen.add(ta);
+        targets.push(ta);
       }
     }
 
-    // textarea：按顺序填两段评语
-    const textareas = document.querySelectorAll('textarea');
-    for (const ta of textareas) {
-      if (ta.value && ta.value.trim() !== '') continue; // 已有内容跳过
-      let text;
-      if (STATE.textIndex === 0) {
-        text = CONFIG.commentBest;
-      } else if (STATE.textIndex === 1) {
-        text = CONFIG.commentImprove;
-      } else {
-        // 超出两道的兜底：循环使用满意评语
-        text = CONFIG.commentBest;
+    // 2. 兼容富文本 / contenteditable / role="textbox" 类型的评语框
+    const editables = queryAllPageElements('[contenteditable="true"], [contenteditable=""], [role="textbox"]');
+    for (const ed of editables) {
+      if (ed.tagName === 'TEXTAREA' || ed.tagName === 'INPUT') continue;
+      if (!isVisible(ed)) continue;
+      if (!seen.has(ed)) {
+        seen.add(ed);
+        targets.push(ed);
       }
-      STATE.textIndex++;
-      ta.value = text;
-      triggerVueInput(ta);
+    }
+
+    return targets;
+  }
+
+  // 填写文本框与文本域：
+  //   textarea / contenteditable 按顺序对应两道主观题评语（满意/改进）
+  //   若页面没有 textarea 但存在普通文本 input，也按顺序填入评语；否则普通 input 填默认文本
+  async function fillTextFields() {
+    const commentTargets = getCommentTargets();
+    log('检测到评语输入框数量:', commentTargets.length);
+
+    for (const el of commentTargets) {
+      if (getFieldText(el) !== '') {
+        STATE.textIndex++;
+        continue;
+      }
+      const text = getNextComment();
+      if (el.tagName === 'TEXTAREA' || el.tagName === 'INPUT') {
+        setNativeInputValue(el, text);
+      } else {
+        setContentEditableValue(el, text);
+      }
+      await delay(80);
+    }
+
+    const inputs = queryAllPageElements(
+      'input:not([type="radio"]):not([type="checkbox"]):not([type="hidden"]):not([type="submit"]):not([type="button"]):not([type="reset"]):not([type="file"]):not([type="image"])'
+    );
+    const useCommentForInputs = commentTargets.length === 0;
+    for (const inp of inputs) {
+      if (inp.disabled || inp.readOnly || !isVisible(inp)) continue;
+      if (inp.classList.contains('matrix_sort') || inp.classList.contains('sortnum')) continue;
+      if (getFieldText(inp) === '') {
+        const text = useCommentForInputs ? getNextComment() : CONFIG.defaultText;
+        setNativeInputValue(inp, text);
+        await delay(50);
+      }
     }
   }
 
   function fillSortInputs() {
-    const sortInputs = document.querySelectorAll('.matrix_sort, .sortnum');
+    const sortInputs = queryAllPageElements('.matrix_sort, .sortnum');
     for (let i = 0; i < sortInputs.length; i++) {
       if (!sortInputs[i].value || sortInputs[i].value === '') {
-        sortInputs[i].value = String(i + 1);
+        setNativeInputValue(sortInputs[i], String(i + 1));
         sortInputs[i].classList.add('sortnum-sel');
-        triggerVueInput(sortInputs[i]);
       }
     }
   }
 
   function fillCheckboxes() {
-    const checkboxes = document.querySelectorAll('input[type="checkbox"]:not(:checked)');
+    const checkboxes = queryAllPageElements('input[type="checkbox"]:not(:checked)');
     for (const cb of checkboxes) {
       if ((cb.id || '').startsWith('ae-')) continue;
       cb.click();
@@ -428,9 +654,9 @@
     }
   }
 
-  /* =========================================================================
-   *  控制面板 —— 现代玻璃拟态 UI
-   * ========================================================================= */
+  /* ============================================================================
+   *  控制面板 — 现代玻璃拟态 UI
+   * ============================================================================ */
   function createPanel() {
     // 若已存在则移除（防重复）
     const old = document.getElementById('auto-eval-panel');
@@ -555,7 +781,7 @@
       '<div class="ae-header" id="ae-header">' +
         '<div class="ae-header-left">' +
           '<div class="ae-logo">📚</div>' +
-          '<div class="ae-title">自动评教助手<span>HLJU · v3.0</span></div>' +
+          '<div class="ae-title">自动评教助手<span>HLJU · v3.0.1</span></div>' +
         '</div>' +
         '<span class="ae-close" id="ae-close">&times;</span>' +
       '</div>' +
@@ -615,7 +841,7 @@
     };
     document.getElementById('ae-start').onclick = start;
     document.getElementById('ae-stop').onclick = stop;
-    // 自动提交开关（点整行切换方块亮灭）
+    // 自动提交开关 (点整行切换方块亮灭)
     const toggle = document.getElementById('ae-toggle');
     function syncToggle() {
       if (CONFIG.mode === 'auto') toggle.classList.add('on');
@@ -625,6 +851,7 @@
     document.getElementById('ae-auto-row').onclick = function () {
       CONFIG.mode = CONFIG.mode === 'auto' ? 'manual' : 'auto';
       syncToggle();
+      saveConfig();
       log('模式切换:', CONFIG.mode);
     };
     // 评分档位
@@ -634,25 +861,32 @@
         segBtns.forEach(function (b) { b.classList.remove('active'); });
         btn.classList.add('active');
         CONFIG.scoreLevel = btn.dataset.score;
+        saveConfig();
         log('评分档位 → ' + CONFIG.scoreLevel + ' 分');
       };
     });
-    // 评语展开（动画折叠）
+    // 评语展开 (动画折叠)
     const advToggle = document.getElementById('ae-adv-toggle');
     const adv = document.getElementById('ae-adv');
     advToggle.onclick = function () {
       adv.classList.toggle('open');
       advToggle.classList.toggle('open');
     };
-    // 评语保存
-    document.getElementById('ae-cmt-best').onblur = function () {
-      CONFIG.commentBest = this.value;
+    // 评语实时保存（input + blur）
+    const bestEl = document.getElementById('ae-cmt-best');
+    const improveEl = document.getElementById('ae-cmt-improve');
+    const onBestChange = function () {
+      CONFIG.commentBest = bestEl.value;
       saveConfig();
     };
-    document.getElementById('ae-cmt-improve').onblur = function () {
-      CONFIG.commentImprove = this.value;
+    const onImproveChange = function () {
+      CONFIG.commentImprove = improveEl.value;
       saveConfig();
     };
+    bestEl.oninput = onBestChange;
+    bestEl.onblur = onBestChange;
+    improveEl.oninput = onImproveChange;
+    improveEl.onblur = onImproveChange;
   }
 
   function setStatus(msg, color) {
@@ -669,9 +903,9 @@
     }
   }
 
-  /* =========================================================================
-   *  配置持久化（localStorage）
-   * ========================================================================= */
+  /* ============================================================================
+   *  配置持久化 (localStorage)
+   * ============================================================================ */
   function saveConfig() {
     try {
       localStorage.setItem(
@@ -699,9 +933,9 @@
     } catch (e) {}
   }
 
-  /* =========================================================================
+  /* ============================================================================
    *  启停控制
-   * ========================================================================= */
+   * ============================================================================ */
   async function start() {
     if (STATE.running) {
       toast('已在运行中...');
@@ -753,9 +987,9 @@
     toast('已停止');
   }
 
-  /* =========================================================================
-   *  面板显示控制：只在评教页（list/survey）显示，课表等其他页面自动隐藏
-   * ========================================================================= */
+  /* ============================================================================
+   *  面板显示控制：只在评教页 (list/survey) 显示，课表等其他页面自动隐藏
+   * ============================================================================ */
   function isEvalPage() {
     const p = detectPage();
     return p === 'list' || p === 'survey';
@@ -768,13 +1002,13 @@
     panel.style.display = isEvalPage() ? 'block' : 'none';
   }
 
-  /* =========================================================================
+  /* ============================================================================
    *  初始化
-   * ========================================================================= */
+   * ============================================================================ */
   function init() {
     loadConfig();
 
-    log('脚本已加载 v3.0.0, 当前页面:', detectPage(), '| 模式:', CONFIG.mode);
+    log('脚本已加载 v3.0.1, 当前页面:', detectPage(), '| 模式:', CONFIG.mode);
 
     // 仅在评教页面创建并显示面板
     if (isEvalPage()) {
