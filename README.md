@@ -31,8 +31,8 @@
 
 | 文件 | 说明 |
 |------|------|
-| `HLJU-PingJiao-Auto.user.js` | 油猴脚本源码（865行），直接导入 Tampermonkey/ScriptCat |
-| `index.html` | 开发文档与使用教程网站（单文件，浏览器直接打开） |
+| `HLJU-PingJiao-Auto.user.js` | 油猴脚本源码（v3.0.1），直接导入 Tampermonkey/ScriptCat |
+| `index.html` | 开发文档与使用教程网站（单文件，已同步 v3.0.1 源码，浏览器直接打开） |
 | `README.md` | 本文件 |
 
 ---
@@ -80,11 +80,17 @@
 
 ---
 
+## 更新日志
+
+- **v3.0.1**：修复自动输入评语失效问题（排除脚本控制面板 `<textarea>` 干扰、改用原生原型 setter 与完整输入事件同步 Vue/VUX 状态、兼容 `contenteditable` / Shadow DOM / 同源 `iframe`，并增加单选框点击后等待渲染与二次补填校验）。
+
+---
+
 ## 技术架构
 
 | 项目 | 内容 |
 |------|------|
-| 版本 | v3.0.0 |
+| 版本 | v3.0.1 |
 | 运行环境 | Tampermonkey / ScriptCat |
 | 兼容浏览器 | Chrome / Edge / Firefox / 360 |
 | 匹配域名 | `*://zlpj.hlju.edu.cn/*` |
@@ -120,6 +126,12 @@
 <summary><b>如何重新评教？</b></summary>
 
 清除浏览器 localStorage 中的 `hlju_pj_done_v2` 记录，或重新安装脚本。
+</details>
+
+<details>
+<summary><b>评语未自动填入？</b></summary>
+
+v3.0.1 已修复该问题，建议更新到最新版后在手动模式下核验。
 </details>
 
 ---
